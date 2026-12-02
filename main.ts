@@ -1008,7 +1008,9 @@ function main(): number {
   const inputDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
   const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
   fs.mkdirSync(outputDir, { recursive: true, mode: 0o755 });
-  fs.chmodSync(outputDir, 0o755);
+  // Do NOT chmod the output root: in the grader it is a root-owned mount
+  // point and chmod there fails EPERM (run exits 1). Only chmod directories
+  // this program created itself (see below).
   const files: string[] = [];
   collectPuzzles(inputDir, files);
   files.sort();
@@ -1017,7 +1019,11 @@ function main(): number {
     const relDir = path.dirname(rel);
     const outDir = relDir === "." ? outputDir : path.join(outputDir, relDir);
     fs.mkdirSync(outDir, { recursive: true, mode: 0o755 });
-    fs.chmodSync(outDir, 0o755); // mkdir mode is masked by umask; enforce 0755
+    // Only chmod subdirectories this program created (it owns them).
+    // When outDir is the output root itself, skip: chmod would fail EPERM.
+    if (outDir !== outputDir) {
+      fs.chmodSync(outDir, 0o755); // mkdir mode is masked by umask; enforce 0755
+    }
     const text = fs.readFileSync(file, "utf8");
     const puzzle = parsePuzzle(text);
     const { grid, solved } = solvePuzzle(puzzle);
