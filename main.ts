@@ -1439,6 +1439,20 @@ export class Solver {
       }
       if (best === 0) break;
     }
+    // v4-D2: guided exact-search fallback for very-near misses
+    // (best <= 2). Measured: a best=2 grid solved in 20 nodes / 32 ms,
+    // while a best=8 grid thrashed 20001 nodes / 112 s without finding
+    // it — so the threshold is 2 and the node cap is 1000 (fixed counts,
+    // deterministic). Only triggers on deterministic near-miss state.
+    if (best > 0 && best <= 2) {
+      this.guide = bestGrid;
+      this.nodes = 0;
+      this.nodeCap = 1000;
+      this.aborted = false;
+      const found = this.search();
+      this.guide = null;
+      if (found) return true;
+    }
     this.grid = bestGrid;
     // A zero-cost grid satisfies every clue (rows are valid placements
     // and every column min-cost is 0).
