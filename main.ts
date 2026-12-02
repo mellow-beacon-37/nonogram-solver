@@ -448,6 +448,413 @@ export function lineMinCost(
 }
 
 // ---------------------------------------------------------------------------
+// Min-plus prefix/suffix tables for one line, and single-cell queries.
+//
+// buildFG computes f[i][j] (min cost of placing blocks 0..i-1 in the first
+// j cells) and g[i][j] (min cost of placing blocks i.. in cells [j,n)).
+// queryCell returns the min cost of the line with cell j FORCED to v,
+// measured against the line with cell j set to v. cellTrueCost converts
+// the two forced queries into the TRUE new min cost of the line if cell j
+// is set to v (the placement may differ from the line at that cell).
+// ---------------------------------------------------------------------------
+
+const FG_INF = 1e9;
+
+export function buildFG(
+  clue: number[],
+  col: Int8Array,
+  f: Int32Array,
+  g: Int32Array,
+): void {
+  const n = col.length;
+  const m = clue.length;
+  const W = n + 1;
+  let filled = 0;
+  f[0] = 0;
+  for (let j = 1; j <= n; j++) {
+    filled += col[j - 1] === 1 ? 1 : 0;
+    f[j] = filled;
+  }
+  for (let i = 1; i <= m; i++) {
+    const b = clue[i - 1];
+    const row = i * W;
+    const prev = (i - 1) * W;
+    f[row] = FG_INF;
+    for (let j = 1; j <= n; j++) {
+      let best = f[row + j - 1] + (col[j - 1] === 1 ? 1 : 0);
+      if (j >= b) {
+        const s = j - b;
+        let blockCost = 0;
+        for (let k = s; k < j; k++) if (col[k] === 0) blockCost++;
+        const prevCost = s === 0 ? f[prev] : f[prev + s - 1] + (col[s - 1] === 1 ? 1 : 0);
+        const tot = prevCost + blockCost;
+        if (tot < best) best = tot;
+      }
+      f[row + j] = best;
+    }
+  }
+  filled = 0;
+  g[m * W + n] = 0;
+  for (let j = n - 1; j >= 0; j--) {
+    filled += col[j] === 1 ? 1 : 0;
+    g[m * W + j] = filled;
+  }
+  for (let i = m - 1; i >= 0; i--) {
+    const b = clue[i];
+    const row = i * W;
+    const next = (i + 1) * W;
+    g[row + n] = FG_INF;
+    for (let j = n - 1; j >= 0; j--) {
+      let best = g[row + j + 1] + (col[j] === 1 ? 1 : 0);
+      if (j + b <= n) {
+        let blockCost = 0;
+        for (let k = j; k < j + b; k++) if (col[k] === 0) blockCost++;
+        const e = j + b;
+        let tot: number;
+        if (e === n) tot = i + 1 === m ? blockCost : FG_INF;
+        else tot = blockCost + (col[e] === 1 ? 1 : 0) + g[next + e + 1];
+        if (tot < best) best = tot;
+      }
+      g[row + j] = best;
+    }
+  }
+}
+
+export function queryCell(
+  clue: number[],
+  col: Int8Array,
+  f: Int32Array,
+  g: Int32Array,
+  emptyPref: Int32Array,
+  j: number,
+  v: number,
+): number {
+  const n = col.length;
+  const m = clue.length;
+  const W = n + 1;
+  if (v === 0) {
+    let best = FG_INF;
+    for (let i = 0; i <= m; i++) {
+      const tot = f[i * W + j] + g[i * W + j + 1];
+      if (tot < best) best = tot;
+    }
+    return best;
+  }
+  let best = FG_INF;
+  for (let i = 0; i < m; i++) {
+    const b = clue[i];
+    const sMin = Math.max(0, j - b + 1);
+    const sMax = Math.min(j, n - b);
+    for (let s = sMin; s <= sMax; s++) {
+      const e = s + b;
+      const blockCost = emptyPref[e] - emptyPref[s] - (col[j] === 0 ? 1 : 0);
+      const prevCost = s === 0 ? f[i * W] : f[i * W + s - 1] + (col[s - 1] === 1 ? 1 : 0);
+      let after: number;
+      if (e === n) after = i + 1 === m ? 0 : FG_INF;
+      else after = (col[e] === 1 ? 1 : 0) + g[(i + 1) * W + e + 1];
+      const tot = prevCost + blockCost + after;
+      if (tot < best) best = tot;
+    }
+  }
+  return best;
+}
+
+// True new min cost of a line if cell j is set to v, from the forced
+// queries q0 = queryCell(j, 0), q1 = queryCell(j, 1), and the cell's
+// current value orig. (queryCell measures against the line with cell j
+// set to the forced value; converting back to the original line and
+// then to the line with cell j = v gives this formula.)
+export function cellTrueCost(q0: number, q1: number, orig: number, v: number): number {
+  const R0 = q0 + (0 !== orig ? 1 : 0);
+  const R1 = q1 + (1 !== orig ? 1 : 0);
+  const c0 = R0 + (0 !== v ? 1 : 0) - (0 !== orig ? 1 : 0);
+  const c1 = R1 + (1 !== v ? 1 : 0) - (1 !== orig ? 1 : 0);
+  return Math.min(c0, c1);
+}
+
+// ---------------------------------------------------------------------------
+// Gibbs simulated annealing for large puzzles.
+//
+// State: every row is a valid placement; energy = sum of column min
+// costs. A move resamples one row: per-cell true column costs come from
+// exact min-plus f/g queries, a row DP with temperature-scaled Gumbel
+// noise proposes a new placement, and Metropolis acceptance uses the
+// exact energy change. Deterministic: fixed seed, fixed sweep counts,
+// no clock, no network.
+// ---------------------------------------------------------------------------
+
+export class GibbsSA {
+  W: number;
+  H: number;
+  rowClues: number[][];
+  colClues: number[][];
+  grid: Int8Array;
+  rngState: number;
+  colF: Int32Array[];
+  colG: Int32Array[];
+  colEmptyPref: Int32Array[];
+  colBuf: Int8Array;
+  colCosts: Int32Array;
+  colDirty: Uint8Array;
+  total: number;
+  bestGrid: Int8Array;
+  fBuf: Int32Array;
+  choiceBuf: Uint8Array;
+  filledPref: Int32Array;
+  emptyPref: Int32Array;
+  lineBuf: Int8Array;
+  placementBuf: Int8Array;
+  scratch: { f: Int32Array; choice: Uint8Array; filledPref: Int32Array; emptyPref: Int32Array };
+
+  constructor(puzzle: Puzzle, seed = 0x12345678) {
+    this.W = puzzle.width;
+    this.H = puzzle.height;
+    this.rowClues = puzzle.rowClues;
+    this.colClues = puzzle.colClues;
+    this.grid = new Int8Array(this.W * this.H);
+    this.rngState = seed >>> 0;
+    this.colF = [];
+    this.colG = [];
+    this.colEmptyPref = [];
+    this.colBuf = new Int8Array(this.H);
+    this.colCosts = new Int32Array(this.W);
+    this.colDirty = new Uint8Array(this.W).fill(1);
+    this.total = 0;
+    this.bestGrid = new Int8Array(this.W * this.H);
+    const maxLine = Math.max(this.W, this.H);
+    const maxBlocks = Math.ceil(maxLine / 2) + 1;
+    const dpSize = (maxBlocks + 1) * (maxLine + 1);
+    this.fBuf = new Int32Array(dpSize);
+    this.choiceBuf = new Uint8Array(dpSize);
+    this.filledPref = new Int32Array(maxLine + 1);
+    this.emptyPref = new Int32Array(maxLine + 1);
+    this.lineBuf = new Int8Array(maxLine);
+    this.placementBuf = new Int8Array(maxLine);
+    this.scratch = { f: this.fBuf, choice: this.choiceBuf, filledPref: this.filledPref, emptyPref: this.emptyPref };
+    for (let c = 0; c < this.W; c++) {
+      const m = this.colClues[c].length;
+      const Wd = this.H + 1;
+      this.colF.push(new Int32Array((m + 1) * Wd));
+      this.colG.push(new Int32Array((m + 1) * Wd));
+      this.colEmptyPref.push(new Int32Array(this.H + 1));
+    }
+  }
+
+  rnd(): number {
+    this.rngState = (Math.imul(this.rngState, 1664525) + 1013904223) >>> 0;
+    return this.rngState / 4294967296;
+  }
+
+  gumbel(): number {
+    return -Math.log(-Math.log(1 - this.rnd() * (1 - 1e-12)));
+  }
+
+  readCol(c: number): void {
+    for (let r = 0; r < this.H; r++) this.colBuf[r] = this.grid[r * this.W + c];
+  }
+
+  recomputeColCost(c: number): number {
+    this.readCol(c);
+    const cost = lineMinCost(this.colClues[c], this.colBuf.subarray(0, this.H), this.placementBuf, this.scratch);
+    this.colCosts[c] = cost;
+    return cost;
+  }
+
+  buildColFG(c: number): void {
+    if (!this.colDirty[c]) return;
+    this.readCol(c);
+    buildFG(this.colClues[c], this.colBuf.subarray(0, this.H), this.colF[c], this.colG[c]);
+    const ep = this.colEmptyPref[c];
+    for (let k = 0; k < this.H; k++) ep[k + 1] = ep[k] + (this.colBuf[k] === 0 ? 1 : 0);
+    this.colDirty[c] = 0;
+  }
+
+  initRows(): void {
+    for (let r = 0; r < this.H; r++) {
+      for (let c = 0; c < this.W; c++) this.lineBuf[c] = 0;
+      lineMinCost(this.rowClues[r], this.lineBuf.subarray(0, this.W), this.placementBuf, this.scratch);
+      const off = r * this.W;
+      for (let c = 0; c < this.W; c++) this.grid[off + c] = this.placementBuf[c];
+    }
+    this.total = 0;
+    for (let c = 0; c < this.W; c++) this.total += this.recomputeColCost(c);
+    this.colDirty.fill(1);
+    this.bestGrid = this.grid.slice();
+  }
+
+  // Set the grid from an external source (e.g. the best grid so far) and
+  // recompute all column costs.
+  setGrid(src: Int8Array): void {
+    this.grid.set(src);
+    this.total = 0;
+    for (let c = 0; c < this.W; c++) this.total += this.recomputeColCost(c);
+    this.colDirty.fill(1);
+    this.bestGrid = this.grid.slice();
+  }
+
+  // Random valid block shifts on one row (perturbation: keeps the row a
+  // valid placement while moving it to a new basin).
+  perturbRow(r: number, shifts: number): void {
+    const off = r * this.W;
+    for (let s = 0; s < shifts; s++) {
+      const blocks: [number, number][] = [];
+      let c = 0;
+      while (c < this.W) {
+        if (this.grid[off + c] === 1) {
+          let e = c;
+          while (e + 1 < this.W && this.grid[off + e + 1] === 1) e++;
+          blocks.push([c, e]);
+          c = e + 1;
+        } else c++;
+      }
+      if (blocks.length === 0) return;
+      const bi = Math.floor(this.rnd() * blocks.length);
+      const [bs, be] = blocks[bi];
+      const dir = this.rnd() < 0.5 ? -1 : 1;
+      if (dir === -1) {
+        const minStart = bi === 0 ? 0 : blocks[bi - 1][1] + 2;
+        if (bs > minStart) {
+          this.grid[off + be] = 0;
+          this.grid[off + bs - 1] = 1;
+        }
+      } else {
+        const maxEnd = bi === blocks.length - 1 ? this.W - 1 : blocks[bi + 1][0] - 2;
+        if (be < maxEnd) {
+          this.grid[off + bs] = 0;
+          this.grid[off + be + 1] = 1;
+        }
+      }
+    }
+  }
+
+  // Perturb kRows random rows, then recompute costs.
+  perturb(kRows: number, shiftsPerRow: number): void {
+    for (let k = 0; k < kRows; k++) {
+      this.perturbRow(Math.floor(this.rnd() * this.H), shiftsPerRow);
+    }
+    this.total = 0;
+    for (let c = 0; c < this.W; c++) this.total += this.recomputeColCost(c);
+    this.colDirty.fill(1);
+  }
+
+  // One row move: propose a placement via noisy minimizing DP, Metropolis
+  // accept on the exact energy change. Returns true if accepted.
+  moveRow(r: number, T: number): boolean {
+    const off = r * this.W;
+    const b0 = new Float64Array(this.W);
+    const b1 = new Float64Array(this.W);
+    for (let c = 0; c < this.W; c++) {
+      this.buildColFG(c);
+      this.readCol(c);
+      const q0 = queryCell(this.colClues[c], this.colBuf.subarray(0, this.H), this.colF[c], this.colG[c], this.colEmptyPref[c], r, 0);
+      const q1 = queryCell(this.colClues[c], this.colBuf.subarray(0, this.H), this.colF[c], this.colG[c], this.colEmptyPref[c], r, 1);
+      const origVal = this.grid[off + c];
+      b0[c] = cellTrueCost(q0, q1, origVal, 0);
+      b1[c] = cellTrueCost(q0, q1, origVal, 1);
+    }
+    const clue = this.rowClues[r];
+    const m = clue.length;
+    const n = this.W;
+    const Wd = n + 1;
+    const nw0 = new Float64Array(n);
+    const nw1 = new Float64Array(n);
+    for (let c = 0; c < n; c++) {
+      nw0[c] = b0[c] - T * this.gumbel();
+      nw1[c] = b1[c] - T * this.gumbel();
+    }
+    const INF = 1e18;
+    const dp = new Float64Array((m + 1) * Wd).fill(INF);
+    const ch = new Uint8Array((m + 1) * Wd);
+    const pref1 = new Float64Array(n + 1);
+    for (let k = 0; k < n; k++) pref1[k + 1] = pref1[k] + nw1[k];
+    let run0 = 0;
+    dp[0] = 0;
+    for (let j = 1; j <= n; j++) {
+      run0 += nw0[j - 1];
+      dp[j] = run0;
+    }
+    for (let i = 1; i <= m; i++) {
+      const b = clue[i - 1];
+      const row = i * Wd;
+      const prev = (i - 1) * Wd;
+      dp[row] = INF;
+      for (let j = 1; j <= n; j++) {
+        let best = dp[row + j - 1] + nw0[j - 1];
+        let choice = 0;
+        if (j >= b) {
+          const s = j - b;
+          const prevCost = s === 0 ? dp[prev] : dp[prev + s - 1] + nw0[s - 1];
+          const tot = prevCost + (pref1[j] - pref1[s]);
+          if (tot < best) {
+            best = tot;
+            choice = 1;
+          }
+        }
+        dp[row + j] = best;
+        ch[row + j] = choice;
+      }
+    }
+    if (dp[m * Wd + n] >= INF / 2) return false;
+    const placement = new Int8Array(n);
+    let i = m;
+    let j = n;
+    while (i > 0) {
+      if (ch[i * Wd + j] === 1) {
+        const b = clue[i - 1];
+        const s = j - b;
+        for (let k = s; k < j; k++) placement[k] = 1;
+        j = s > 0 ? s - 1 : 0;
+        i--;
+      } else {
+        j--;
+      }
+    }
+    let newTotal = this.total;
+    const newColCosts = new Int32Array(this.W);
+    for (let c = 0; c < this.W; c++) {
+      if (placement[c] !== this.grid[off + c]) {
+        const nc = placement[c] === 0 ? b0[c] : b1[c];
+        newColCosts[c] = nc;
+        newTotal += nc - this.colCosts[c];
+      }
+    }
+    const delta = newTotal - this.total;
+    if (delta <= 0 || this.rnd() < Math.exp(-delta / T)) {
+      for (let c = 0; c < this.W; c++) {
+        if (placement[c] !== this.grid[off + c]) {
+          this.grid[off + c] = placement[c];
+          this.colCosts[c] = newColCosts[c];
+          this.colDirty[c] = 1;
+        }
+      }
+      this.total = newTotal;
+      return true;
+    }
+    return false;
+  }
+
+  // Run sweeps of row moves, cooling geometrically from T0 to T1.
+  // Returns the best total seen. this.bestGrid holds the best grid.
+  run(sweeps: number, T0: number, T1: number): number {
+    const logRatio = Math.log(T1 / T0);
+    let best = this.total;
+    this.bestGrid = this.grid.slice();
+    for (let s = 0; s < sweeps; s++) {
+      const T = T0 * Math.exp((logRatio * s) / sweeps);
+      for (let r = 0; r < this.H; r++) {
+        this.moveRow(r, T);
+      }
+      if (this.total < best) {
+        best = this.total;
+        this.bestGrid = this.grid.slice();
+      }
+      if (this.total === 0) break;
+    }
+    return best;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Puzzle.
 // ---------------------------------------------------------------------------
 
@@ -945,21 +1352,45 @@ export class Solver {
       // Small puzzle: exact DFS is fast.
       return this.search();
     }
-    // Large puzzle: propagation leaves most cells unknown and unguided
-    // exact DFS thrashes. Anneal first for a close-to-valid grid, then run
-    // the exact search with its placements ordered by agreement with that
-    // grid (ordering only — the search stays exact). On failure, leave the
-    // annealing grid as the best-effort answer.
-    const propagated = this.grid.slice();
-    if (this.anneal()) return true;
-    this.guide = this.grid.slice();
-    this.grid = propagated;
-    this.nodes = 0;
-    this.aborted = false;
-    this.nodeCap = 150;
-    if (this.search()) return true;
-    this.grid = this.guide;
-    return false;
+    // Large puzzle: propagation leaves most cells unknown and exact DFS
+    // thrashes, and single-cell annealing plateaus far from 0. Use Gibbs
+    // simulated annealing with whole-row resampling moves (exact min-plus
+    // column costs, deterministic fixed seeds and sweep counts), in
+    // cycles: each cycle after the first perturbs the best grid found so
+    // far (random valid block shifts) to reach a new basin. On failure,
+    // leave the best grid found as the best-effort answer.
+    const cells = this.W * this.H;
+    // Sweep budgets by size (calibrated so a whole 10-puzzle set stays
+    // well inside the 60 s limit): the 40-50 tier gets the most work
+    // because it is the one that actually solves; the 60-70 tier gets a
+    // short lottery-ticket run only, since a long run there cannot finish
+    // inside the budget anyway.
+    const isMid = cells <= 2600;
+    const cycles = isMid ? 2 : 1;
+    const sweepsPerCycle = isMid ? 1500 : 200;
+    const sa = new GibbsSA(
+      { width: this.W, height: this.H, rowClues: this.rowClues, colClues: this.colClues },
+      0x12345678,
+    );
+    sa.initRows();
+    let best = sa.total;
+    let bestGrid = sa.bestGrid.slice();
+    for (let cycle = 0; cycle < cycles; cycle++) {
+      if (cycle > 0) {
+        sa.setGrid(bestGrid);
+        sa.perturb(8, 6);
+      }
+      const b = sa.run(sweepsPerCycle, cycle === 0 ? 5 : 3, 0.02);
+      if (b < best) {
+        best = b;
+        bestGrid = sa.bestGrid.slice();
+      }
+      if (best === 0) break;
+    }
+    this.grid = bestGrid;
+    // A zero-cost grid satisfies every clue (rows are valid placements
+    // and every column min-cost is 0).
+    return best === 0;
   }
 }
 
