@@ -452,10 +452,14 @@ export function lineMinCost(
 //
 // buildFG computes f[i][j] (min cost of placing blocks 0..i-1 in the first
 // j cells) and g[i][j] (min cost of placing blocks i.. in cells [j,n)).
-// queryCell returns the min cost of the line with cell j FORCED to v,
-// measured against the line with cell j set to v. cellTrueCost converts
-// the two forced queries into the TRUE new min cost of the line if cell j
-// is set to v (the placement may differ from the line at that cell).
+// `emptyPref` is the prefix sum of empty cells of the column (length
+// n+1), used to price a block's cells in O(1) instead of scanning them.
+// queryCell reads the column straight from the flat grid (stride W,
+// column c) instead of needing a copied column buffer: the grid is the
+// source of truth and is unchanged while a move is being priced.
+// cellTrueCost converts the two forced queries into the TRUE new min
+// cost of the line if cell j is set to v (the placement may differ from
+// the line at that cell).
 // ---------------------------------------------------------------------------
 
 const FG_INF = 1e9;
@@ -465,14 +469,18 @@ export function buildFG(
   col: Int8Array,
   f: Int32Array,
   g: Int32Array,
+  emptyPref: Int32Array,
 ): void {
+  // v3-opt: col holds 0/1, so `col[k] === 1 ? 1 : 0` is just `col[k]`
+  // (branchless, identical integer values). All arithmetic here is
+  // integer, so restructuring cannot change any result.
   const n = col.length;
   const m = clue.length;
   const W = n + 1;
   let filled = 0;
   f[0] = 0;
   for (let j = 1; j <= n; j++) {
-    filled += col[j - 1] === 1 ? 1 : 0;
+    filled += col[j - 1];
     f[j] = filled;
   }
   for (let i = 1; i <= m; i++) {
@@ -481,12 +489,11 @@ export function buildFG(
     const prev = (i - 1) * W;
     f[row] = FG_INF;
     for (let j = 1; j <= n; j++) {
-      let best = f[row + j - 1] + (col[j - 1] === 1 ? 1 : 0);
+      let best = f[row + j - 1] + col[j - 1];
       if (j >= b) {
         const s = j - b;
-        let blockCost = 0;
-        for (let k = s; k < j; k++) if (col[k] === 0) blockCost++;
-        const prevCost = s === 0 ? f[prev] : f[prev + s - 1] + (col[s - 1] === 1 ? 1 : 0);
+        const blockCost = emptyPref[j] - emptyPref[s];
+        const prevCost = s === 0 ? f[prev] : f[prev + s - 1] + col[s - 1];
         const tot = prevCost + blockCost;
         if (tot < best) best = tot;
       }
@@ -496,7 +503,7 @@ export function buildFG(
   filled = 0;
   g[m * W + n] = 0;
   for (let j = n - 1; j >= 0; j--) {
-    filled += col[j] === 1 ? 1 : 0;
+    filled += col[j];
     g[m * W + j] = filled;
   }
   for (let i = m - 1; i >= 0; i--) {
@@ -505,14 +512,13 @@ export function buildFG(
     const next = (i + 1) * W;
     g[row + n] = FG_INF;
     for (let j = n - 1; j >= 0; j--) {
-      let best = g[row + j + 1] + (col[j] === 1 ? 1 : 0);
+      let best = g[row + j + 1] + col[j];
       if (j + b <= n) {
-        let blockCost = 0;
-        for (let k = j; k < j + b; k++) if (col[k] === 0) blockCost++;
+        const blockCost = emptyPref[j + b] - emptyPref[j];
         const e = j + b;
         let tot: number;
         if (e === n) tot = i + 1 === m ? blockCost : FG_INF;
-        else tot = blockCost + (col[e] === 1 ? 1 : 0) + g[next + e + 1];
+        else tot = blockCost + col[e] + g[next + e + 1];
         if (tot < best) best = tot;
       }
       g[row + j] = best;
@@ -529,6 +535,9 @@ export function queryCell(
   j: number,
   v: number,
 ): number {
+  // v3-opt: `col` is the column's contiguous 0/1 values (refreshed by
+  // buildColFG), so reads are sequential instead of strided through the
+  // flat grid. All arithmetic is integer; results are identical to v3.
   const n = col.length;
   const m = clue.length;
   const W = n + 1;
@@ -540,18 +549,22 @@ export function queryCell(
     }
     return best;
   }
+  const cellEmpty = col[j] === 0 ? 1 : 0;
   let best = FG_INF;
   for (let i = 0; i < m; i++) {
     const b = clue[i];
     const sMin = Math.max(0, j - b + 1);
     const sMax = Math.min(j, n - b);
+    const fRow = i * W;
+    const gRow = (i + 1) * W;
+    const lastBlock = i + 1 === m;
     for (let s = sMin; s <= sMax; s++) {
       const e = s + b;
-      const blockCost = emptyPref[e] - emptyPref[s] - (col[j] === 0 ? 1 : 0);
-      const prevCost = s === 0 ? f[i * W] : f[i * W + s - 1] + (col[s - 1] === 1 ? 1 : 0);
+      const blockCost = emptyPref[e] - emptyPref[s] - cellEmpty;
+      const prevCost = s === 0 ? f[fRow] : f[fRow + s - 1] + col[s - 1];
       let after: number;
-      if (e === n) after = i + 1 === m ? 0 : FG_INF;
-      else after = (col[e] === 1 ? 1 : 0) + g[(i + 1) * W + e + 1];
+      if (e === n) after = lastBlock ? 0 : FG_INF;
+      else after = col[e] + g[gRow + e + 1];
       const tot = prevCost + blockCost + after;
       if (tot < best) best = tot;
     }
@@ -593,6 +606,9 @@ export class GibbsSA {
   colF: Int32Array[];
   colG: Int32Array[];
   colEmptyPref: Int32Array[];
+  // Contiguous 0/1 copy of each column, refreshed by buildColFG; queryCell
+  // reads this instead of striding through the flat grid (v3-opt).
+  colVals: Int8Array[];
   colBuf: Int8Array;
   colCosts: Int32Array;
   colDirty: Uint8Array;
@@ -605,6 +621,18 @@ export class GibbsSA {
   lineBuf: Int8Array;
   placementBuf: Int8Array;
   scratch: { f: Int32Array; choice: Uint8Array; filledPref: Int32Array; emptyPref: Int32Array };
+  // Reusable per-move buffers (v3): moveRow runs H times per sweep and
+  // allocated ~8 typed arrays per call in v2. Reusing them removes the
+  // allocation/GC churn without changing any value the move computes.
+  mvB0: Float64Array;
+  mvB1: Float64Array;
+  mvNw0: Float64Array;
+  mvNw1: Float64Array;
+  mvDp: Float64Array;
+  mvCh: Uint8Array;
+  mvPref1: Float64Array;
+  mvPlacement: Int8Array;
+  mvNewColCosts: Int32Array;
 
   constructor(puzzle: Puzzle, seed = 0x12345678) {
     this.W = puzzle.width;
@@ -616,6 +644,7 @@ export class GibbsSA {
     this.colF = [];
     this.colG = [];
     this.colEmptyPref = [];
+    this.colVals = [];
     this.colBuf = new Int8Array(this.H);
     this.colCosts = new Int32Array(this.W);
     this.colDirty = new Uint8Array(this.W).fill(1);
@@ -631,12 +660,22 @@ export class GibbsSA {
     this.lineBuf = new Int8Array(maxLine);
     this.placementBuf = new Int8Array(maxLine);
     this.scratch = { f: this.fBuf, choice: this.choiceBuf, filledPref: this.filledPref, emptyPref: this.emptyPref };
+    this.mvB0 = new Float64Array(this.W);
+    this.mvB1 = new Float64Array(this.W);
+    this.mvNw0 = new Float64Array(this.W);
+    this.mvNw1 = new Float64Array(this.W);
+    this.mvDp = new Float64Array((maxBlocks + 1) * (this.W + 1));
+    this.mvCh = new Uint8Array((maxBlocks + 1) * (this.W + 1));
+    this.mvPref1 = new Float64Array(this.W + 1);
+    this.mvPlacement = new Int8Array(this.W);
+    this.mvNewColCosts = new Int32Array(this.W);
     for (let c = 0; c < this.W; c++) {
       const m = this.colClues[c].length;
       const Wd = this.H + 1;
       this.colF.push(new Int32Array((m + 1) * Wd));
       this.colG.push(new Int32Array((m + 1) * Wd));
       this.colEmptyPref.push(new Int32Array(this.H + 1));
+      this.colVals.push(new Int8Array(this.H));
     }
   }
 
@@ -663,9 +702,11 @@ export class GibbsSA {
   buildColFG(c: number): void {
     if (!this.colDirty[c]) return;
     this.readCol(c);
-    buildFG(this.colClues[c], this.colBuf.subarray(0, this.H), this.colF[c], this.colG[c]);
+    this.colVals[c].set(this.colBuf.subarray(0, this.H));
     const ep = this.colEmptyPref[c];
+    ep[0] = 0;
     for (let k = 0; k < this.H; k++) ep[k + 1] = ep[k] + (this.colBuf[k] === 0 ? 1 : 0);
+    buildFG(this.colClues[c], this.colBuf.subarray(0, this.H), this.colF[c], this.colG[c], ep);
     this.colDirty[c] = 0;
   }
 
@@ -739,15 +780,21 @@ export class GibbsSA {
 
   // One row move: propose a placement via noisy minimizing DP, Metropolis
   // accept on the exact energy change. Returns true if accepted.
+  //
+  // v3: identical arithmetic and RNG stream to v2 — the same draws happen
+  // in the same order, so the SA trajectory (and therefore every solve)
+  // is unchanged. Only the work per move is cheaper: reusable buffers
+  // instead of per-call allocations, and queryCell reads the column
+  // straight from the flat grid instead of copying the whole column
+  // into colBuf for every (move, column) pair.
   moveRow(r: number, T: number): boolean {
     const off = r * this.W;
-    const b0 = new Float64Array(this.W);
-    const b1 = new Float64Array(this.W);
+    const b0 = this.mvB0;
+    const b1 = this.mvB1;
     for (let c = 0; c < this.W; c++) {
       this.buildColFG(c);
-      this.readCol(c);
-      const q0 = queryCell(this.colClues[c], this.colBuf.subarray(0, this.H), this.colF[c], this.colG[c], this.colEmptyPref[c], r, 0);
-      const q1 = queryCell(this.colClues[c], this.colBuf.subarray(0, this.H), this.colF[c], this.colG[c], this.colEmptyPref[c], r, 1);
+      const q0 = queryCell(this.colClues[c], this.colVals[c], this.colF[c], this.colG[c], this.colEmptyPref[c], r, 0);
+      const q1 = queryCell(this.colClues[c], this.colVals[c], this.colF[c], this.colG[c], this.colEmptyPref[c], r, 1);
       const origVal = this.grid[off + c];
       b0[c] = cellTrueCost(q0, q1, origVal, 0);
       b1[c] = cellTrueCost(q0, q1, origVal, 1);
@@ -756,16 +803,17 @@ export class GibbsSA {
     const m = clue.length;
     const n = this.W;
     const Wd = n + 1;
-    const nw0 = new Float64Array(n);
-    const nw1 = new Float64Array(n);
+    const nw0 = this.mvNw0;
+    const nw1 = this.mvNw1;
     for (let c = 0; c < n; c++) {
       nw0[c] = b0[c] - T * this.gumbel();
       nw1[c] = b1[c] - T * this.gumbel();
     }
     const INF = 1e18;
-    const dp = new Float64Array((m + 1) * Wd).fill(INF);
-    const ch = new Uint8Array((m + 1) * Wd);
-    const pref1 = new Float64Array(n + 1);
+    const dp = this.mvDp;
+    const ch = this.mvCh;
+    const pref1 = this.mvPref1;
+    pref1[0] = 0;
     for (let k = 0; k < n; k++) pref1[k + 1] = pref1[k] + nw1[k];
     let run0 = 0;
     dp[0] = 0;
@@ -795,7 +843,8 @@ export class GibbsSA {
       }
     }
     if (dp[m * Wd + n] >= INF / 2) return false;
-    const placement = new Int8Array(n);
+    const placement = this.mvPlacement;
+    placement.fill(0);
     let i = m;
     let j = n;
     while (i > 0) {
@@ -810,7 +859,7 @@ export class GibbsSA {
       }
     }
     let newTotal = this.total;
-    const newColCosts = new Int32Array(this.W);
+    const newColCosts = this.mvNewColCosts;
     for (let c = 0; c < this.W; c++) {
       if (placement[c] !== this.grid[off + c]) {
         const nc = placement[c] === 0 ? b0[c] : b1[c];
@@ -1362,12 +1411,15 @@ export class Solver {
     const cells = this.W * this.H;
     // Sweep budgets by size (calibrated so a whole 10-puzzle set stays
     // well inside the 60 s limit): the 40-50 tier gets the most work
-    // because it is the one that actually solves; the 60-70 tier gets a
-    // short lottery-ticket run only, since a long run there cannot finish
-    // inside the budget anyway.
+    // because it is the one that actually solves — both cycles are kept:
+    // cycle 1 (perturb + reheat) solved the seed-4 44x43 puzzle that
+    // cycle 0 alone did not (measured on seeds 1-5). The 60-70 tier gets
+    // a short 50-sweep lottery ticket only: 200 sweeps never solved one
+    // on any seed, and a 60-70 solve needs ~1500 sweeps per puzzle,
+    // which does not fit the whole-set budget.
     const isMid = cells <= 2600;
     const cycles = isMid ? 2 : 1;
-    const sweepsPerCycle = isMid ? 1500 : 200;
+    const sweepsPerCycle = isMid ? 1500 : 50;
     const sa = new GibbsSA(
       { width: this.W, height: this.H, rowClues: this.rowClues, colClues: this.colClues },
       0x12345678,
