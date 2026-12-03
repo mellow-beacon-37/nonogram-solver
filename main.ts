@@ -5,8 +5,11 @@
 // MAKEFUN_OUTPUT_DIR. Exits 0 on success; any other exit code fails the run.
 //
 // Solver: exact DP line solver to a fixed point, then deterministic
-// backtracking search over line placements (most constrained line first).
-// No clock, no randomness, no network — fully deterministic.
+// backtracking search over line placements (most constrained line first),
+// plus Gibbs simulated annealing for large puzzles. v5 adds an
+// expansion-counted exact stage (E2) after the SA, guided by the SA best
+// grid, which closes SA near-misses (best <= ~12) that v4's D2 could not
+// reach. No clock, no randomness, no network — fully deterministic.
 //
 // Usage: node main.ts   (node22+, erasable TypeScript, stdlib only)
 //   env: MAKEFUN_INPUT_DIR (default /input)
@@ -942,6 +945,22 @@ function lineIsSolved(grid: Int8Array, W: number, H: number): boolean {
 // Solver state: grid + worklist propagation.
 // ---------------------------------------------------------------------------
 
+// v5 exact-search budgets (fixed counts, never wall clock). The v4
+// search() counts one "node" per recursive call, but one call can try up
+// to 256 placements, so its time cost is unpredictable. searchEx counts
+// one "expansion" per child placement tried (each = one propagate), so
+// its worst-case time is bounded by expansions x propagate cost.
+export const V5_CAPS = {
+  placementCap: 8192, // line-placement branching engages up to this many placements
+  // E1 measured 0 solves at caps 300 and 5000 on seeds 1-2 mids (unguided
+  // DFS from a near-blank grid never gets close in budget) and is pure
+  // cost, so it is OFF (0). E2 is the stage that scores.
+  e1Mid: 0, // E1 (exact-first) expansions, 40-50 tier — OFF, measured no gain
+  e1Large: 0, // E1 expansions, 60-70 tier — OFF
+  e2Mid: 2000, // E2 (guided, after SA) expansions, 40-50 tier
+  e2Large: 0, // E2 expansions, 60-70 tier — OFF (SA best 164-220 there, far out of reach)
+};
+
 const MAX_SEARCH_NODES = 200000;
 
 export class Solver {
@@ -953,6 +972,11 @@ export class Solver {
   nodes: number;
   nodeCap: number;
   aborted: boolean;
+  // v5: expansion-counted exact search (searchEx).
+  expansions: number;
+  expansionCap: number;
+  expAborted: boolean;
+  stage: string;
 
   // Scratch buffers reused across line solves.
   lineBuf: Int8Array;
@@ -976,6 +1000,10 @@ export class Solver {
     this.nodes = 0;
     this.nodeCap = MAX_SEARCH_NODES;
     this.aborted = false;
+    this.expansions = 0;
+    this.expansionCap = 0;
+    this.expAborted = false;
+    this.stage = "";
     const maxLine = Math.max(this.W, this.H);
     this.lineBuf = new Int8Array(maxLine);
     this.forcedBuf = new Int8Array(maxLine);
@@ -1392,6 +1420,201 @@ export class Solver {
     return false;
   }
 
+  // v5: pick the unsolved line with the fewest placements, counting up
+  // to `placementCap` (v4 hard-coded 256 unguided / 64 guided, which
+  // forced single-cell branching on every mid puzzle — the measured
+  // minimum placement count there is 14-4368, so 256 never engages).
+  // Candidates are the 12 lines with the fewest unknown cells, in
+  // deterministic order (unknowns, rows before columns, index).
+  // Returns the placement count too, for diagnostics.
+  pickBranchEx(placementCap: number): {
+    isRow: boolean;
+    index: number;
+    placements: Int8Array[];
+    count: number;
+  } | null {
+    const cand: { isRow: boolean; index: number; unknown: number }[] = [];
+    const keep = (isRow: boolean, index: number, unknown: number): void => {
+      if (unknown === 0) return;
+      cand.push({ isRow, index, unknown });
+      cand.sort(
+        (a, b) =>
+          a.unknown - b.unknown ||
+          (a.isRow === b.isRow ? 0 : a.isRow ? -1 : 1) ||
+          a.index - b.index,
+      );
+      if (cand.length > 12) cand.length = 12;
+    };
+    for (let r = 0; r < this.H; r++) {
+      let u = 0;
+      const off = r * this.W;
+      for (let c = 0; c < this.W; c++) if (this.grid[off + c] === -1) u++;
+      keep(true, r, u);
+    }
+    for (let c = 0; c < this.W; c++) {
+      let u = 0;
+      for (let r = 0; r < this.H; r++) if (this.grid[r * this.W + c] === -1) u++;
+      keep(false, c, u);
+    }
+    if (cand.length === 0) return null;
+    let bestCount = Infinity;
+    let best = cand[0];
+    for (const c of cand) {
+      const clue = c.isRow ? this.rowClues[c.index] : this.colClues[c.index];
+      const n = c.isRow ? this.W : this.H;
+      if (c.isRow) this.readRow(c.index);
+      else this.readCol(c.index);
+      const cnt = countPlacements(
+        clue,
+        this.lineBuf.subarray(0, n),
+        placementCap,
+        this.scratchCnt,
+      );
+      if (cnt < bestCount) {
+        bestCount = cnt;
+        best = c;
+      }
+    }
+    const clue = best.isRow ? this.rowClues[best.index] : this.colClues[best.index];
+    const n = best.isRow ? this.W : this.H;
+    const known = new Int8Array(n);
+    if (best.isRow) {
+      const off = best.index * this.W;
+      for (let c = 0; c < this.W; c++) known[c] = this.grid[off + c];
+    } else {
+      for (let r = 0; r < this.H; r++) known[r] = this.grid[r * this.W + best.index];
+    }
+    const placements: Int8Array[] = [];
+    if (bestCount <= placementCap) {
+      const key = clue.join(",") + "|" + String.fromCharCode(...known.map((v) => v + 1));
+      const cached = this.placementCache.get(key);
+      if (cached !== undefined) {
+        for (const p of cached) placements.push(p);
+      } else {
+        enumeratePlacements(
+          clue,
+          known,
+          (p) => {
+            placements.push(p);
+            return placements.length <= placementCap;
+          },
+          { pref: this.scratchPref, suff: this.scratchSuff },
+        );
+        if (this.placementCache.size > 10000) this.placementCache.clear();
+        this.placementCache.set(key, placements.slice());
+      }
+      // With a guide grid, try the placements closest to it first.
+      if (this.guide !== null && placements.length > 1) {
+        const guide = this.guide;
+        const scored = placements.map((p, i) => {
+          let d = 0;
+          if (best.isRow) {
+            const off = best.index * this.W;
+            for (let c = 0; c < this.W; c++) if (p[c] !== guide[off + c]) d++;
+          } else {
+            for (let r = 0; r < this.H; r++) if (p[r] !== guide[r * this.W + best.index]) d++;
+          }
+          return { p, d, i };
+        });
+        scored.sort((a, b) => a.d - b.d || a.i - b.i);
+        placements.length = 0;
+        for (const s of scored) placements.push(s.p);
+      }
+    }
+    return { isRow: best.isRow, index: best.index, placements, count: bestCount };
+  }
+
+  // v5: expansion-counted DFS. One "expansion" = one child placement (or
+  // single-cell value) tried, i.e. one propagate + recursive call, so the
+  // time cost is bounded by maxExpansions x propagate cost. Same
+  // restore-on-failure discipline as search(): on failure or abort the
+  // grid is exactly the entry grid, so a failed stage never disturbs the
+  // SA that follows. Deterministic: fixed order, fixed counts, no clock.
+  searchEx(maxExpansions: number, placementCap: number): boolean {
+    if (this.expAborted) return false;
+    if (lineIsSolved(this.grid, this.W, this.H)) return true;
+    const branch = this.pickBranchEx(placementCap);
+    if (branch === null) return true; // complete
+    const dirtyRows = new Uint8Array(this.H);
+    const dirtyCols = new Uint8Array(this.W);
+    if (branch.placements.length > 0) {
+      for (const p of branch.placements) {
+        if (++this.expansions > maxExpansions) {
+          this.expAborted = true;
+          return false;
+        }
+        const saved = this.grid;
+        this.grid = saved.slice();
+        if (branch.isRow) {
+          const off = branch.index * this.W;
+          for (let c = 0; c < this.W; c++) this.grid[off + c] = p[c];
+          dirtyRows.fill(0);
+          dirtyCols.fill(0);
+          for (let c = 0; c < this.W; c++) dirtyCols[c] = 1;
+        } else {
+          for (let r = 0; r < this.H; r++) this.grid[r * this.W + branch.index] = p[r];
+          dirtyRows.fill(0);
+          dirtyCols.fill(0);
+          for (let r = 0; r < this.H; r++) dirtyRows[r] = 1;
+        }
+        if (this.propagate(dirtyRows, dirtyCols) && this.searchEx(maxExpansions, placementCap))
+          return true;
+        if (this.expAborted) {
+          this.grid = saved;
+          return false;
+        }
+        this.grid = saved;
+      }
+      return false;
+    }
+    // Placement count was capped: branch on a single unknown cell of the
+    // chosen line instead (guide value first when a guide is set).
+    let r0 = -1;
+    let c0 = -1;
+    if (branch.isRow) {
+      const off = branch.index * this.W;
+      for (let c = 0; c < this.W; c++) {
+        if (this.grid[off + c] === -1) {
+          r0 = branch.index;
+          c0 = c;
+          break;
+        }
+      }
+    } else {
+      for (let r = 0; r < this.H; r++) {
+        if (this.grid[r * this.W + branch.index] === -1) {
+          r0 = r;
+          c0 = branch.index;
+          break;
+        }
+      }
+    }
+    if (r0 === -1) return true;
+    const order =
+      this.guide !== null && this.guide[r0 * this.W + c0] === 0 ? [0, 1] : [1, 0];
+    for (const v of order) {
+      if (++this.expansions > maxExpansions) {
+        this.expAborted = true;
+        return false;
+      }
+      const saved = this.grid;
+      this.grid = saved.slice();
+      this.grid[r0 * this.W + c0] = v;
+      dirtyRows.fill(0);
+      dirtyCols.fill(0);
+      dirtyRows[r0] = 1;
+      dirtyCols[c0] = 1;
+      if (this.propagate(dirtyRows, dirtyCols) && this.searchEx(maxExpansions, placementCap))
+        return true;
+      if (this.expAborted) {
+        this.grid = saved;
+        return false;
+      }
+      this.grid = saved;
+    }
+    return false;
+  }
+
   solve(): boolean {
     const dirtyRows = new Uint8Array(this.H).fill(1);
     const dirtyCols = new Uint8Array(this.W).fill(1);
@@ -1401,6 +1624,22 @@ export class Solver {
       // Small puzzle: exact DFS is fast.
       return this.search();
     }
+    // v5-E1: exact-first stage (unguided line-placement DFS, expansion
+    // counted). A failed/aborted stage restores the propagated grid, so
+    // the SA below runs exactly as in v4. Only runs when propagation
+    // left the puzzle unsolved.
+    const cells = this.W * this.H;
+    const isMid = cells <= 2600;
+    const e1Cap = isMid ? V5_CAPS.e1Mid : V5_CAPS.e1Large;
+    if (e1Cap > 0) {
+      this.guide = null;
+      this.expansions = 0;
+      this.expAborted = false;
+      if (this.searchEx(e1Cap, V5_CAPS.placementCap)) {
+        this.stage = "E1";
+        return true;
+      }
+    }
     // Large puzzle: propagation leaves most cells unknown and exact DFS
     // thrashes, and single-cell annealing plateaus far from 0. Use Gibbs
     // simulated annealing with whole-row resampling moves (exact min-plus
@@ -1408,7 +1647,6 @@ export class Solver {
     // cycles: each cycle after the first perturbs the best grid found so
     // far (random valid block shifts) to reach a new basin. On failure,
     // leave the best grid found as the best-effort answer.
-    const cells = this.W * this.H;
     // Sweep budgets by size (calibrated so a whole 10-puzzle set stays
     // well inside the 60 s limit): the 40-50 tier gets the most work
     // because it is the one that actually solves — both cycles are kept:
@@ -1417,7 +1655,6 @@ export class Solver {
     // a short 50-sweep lottery ticket only: 200 sweeps never solved one
     // on any seed, and a 60-70 solve needs ~1500 sweeps per puzzle,
     // which does not fit the whole-set budget.
-    const isMid = cells <= 2600;
     const cycles = isMid ? 2 : 1;
     const sweepsPerCycle = isMid ? 1500 : 50;
     const sa = new GibbsSA(
@@ -1444,6 +1681,7 @@ export class Solver {
     // while a best=8 grid thrashed 20001 nodes / 112 s without finding
     // it — so the threshold is 2 and the node cap is 1000 (fixed counts,
     // deterministic). Only triggers on deterministic near-miss state.
+    // Kept verbatim so v4's one D2 solve is preserved.
     if (best > 0 && best <= 2) {
       this.guide = bestGrid;
       this.nodes = 0;
@@ -1451,7 +1689,30 @@ export class Solver {
       this.aborted = false;
       const found = this.search();
       this.guide = null;
-      if (found) return true;
+      if (found) {
+        this.stage = "D2";
+        return true;
+      }
+    }
+    // v5-E2: guided exact stage for SA results that ended far from
+    // solved (best > 2, where D2 never ran, or where D2 failed). Same
+    // expansion-counted DFS as E1, but placements are ordered by
+    // agreement with the SA best grid. Unlike v4's D variant, the
+    // placement cap here is 8192, so line-placement branching actually
+    // engages instead of falling back to single-cell branching.
+    if (best > 0) {
+      const e2Cap = isMid ? V5_CAPS.e2Mid : V5_CAPS.e2Large;
+      if (e2Cap > 0) {
+        this.guide = bestGrid;
+        this.expansions = 0;
+        this.expAborted = false;
+        if (this.searchEx(e2Cap, V5_CAPS.placementCap)) {
+          this.stage = "E2";
+          this.guide = null;
+          return true;
+        }
+        this.guide = null;
+      }
     }
     this.grid = bestGrid;
     // A zero-cost grid satisfies every clue (rows are valid placements
@@ -1467,6 +1728,9 @@ export function solvePuzzle(puzzle: Puzzle): {
   solved: boolean;
   nodes: number;
   aborted: boolean;
+  stage: string;
+  expansions: number;
+  expAborted: boolean;
 } {
   const solver = new Solver(puzzle);
   const ok = solver.solve();
@@ -1476,6 +1740,9 @@ export function solvePuzzle(puzzle: Puzzle): {
     solved: complete,
     nodes: solver.nodes,
     aborted: solver.aborted,
+    stage: solver.stage,
+    expansions: solver.expansions,
+    expAborted: solver.expAborted,
   };
 }
 
