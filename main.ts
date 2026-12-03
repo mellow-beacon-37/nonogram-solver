@@ -15,7 +15,15 @@
 // default seed stalls at best 28-50 (measured on the fixed sets). The
 // restart is gated to small mid puzzles (<= 1900 cells) so it fits the
 // time budget, and on failure its grid is discarded and v5's D2/E2 run
-// verbatim, so v6 can never be worse than v5. No clock, no randomness,
+// verbatim, so v6 can never be worse than v5. v7 adds a second fresh-seed
+// cold restart (R2, seed 0x11111111) after R: that seed is the only one
+// measured to solve the seed-1 deep-06 mid (48x48, default-seed best 50),
+// which R never reaches because its 2304 cells exceed R's 1900 cap. R2
+// is gated to puzzles where the first SA ended very far (best >= 50) and
+// R did not already land a near-miss (rbest <= 12), so it fires exactly
+// once on the fixed sets and cannot push any seed over the time budget.
+// Same safety net as R: on failure its grid is discarded and D2/E2 run
+// verbatim, so v7 can never be worse than v6. No clock, no randomness,
 // no network — fully deterministic.
 //
 // Usage: node main.ts   (node22+, erasable TypeScript, stdlib only)
@@ -986,6 +994,30 @@ export const V6_RESTART = {
   followupExpCap: 500, // E2 follow-up expansions on a restart near-miss (best <= 12)
 };
 
+// v7 second-restart budgets (fixed counts, never wall clock). D5 swept 6
+// more fresh seeds (0x55555555..0xaaaaaaaa) over the 5 unsolved mids:
+// only 0x66666666 solved anything (seed-3 deep-06, already solved by R),
+// so no new seed beats 0x11111111, the only seed measured to solve the
+// seed-1 deep-06 mid (48x48, default-seed best 50; per-cycle bests
+// [70, 0] — the solve needs the cold cycle 0 + perturb + reheat cycle 1,
+// a 1-cycle run reaches only best 38). R never runs there (2304 cells >
+// 1900 cap), so R2 covers the larger mids R excludes. The best >= 50
+// gate is what keeps the time budget: the other unsolved mids end at
+// first-SA best 38/44/48 (seed-5 case-05, seed-2 deep-06, seed-3
+// case-05), all below 50, so R2 fires exactly once on the fixed sets
+// (seed-1 deep-06, ~7.6 s, and it skips the ~2.7 s E2 burn v6 spends
+// there). The rbest > 12 condition skips a second restart where R
+// already landed a near-miss that the follow-up E2 is the right tool
+// for (seed-2 deep-06, R best 8). On the real graded set R2 fires at
+// most on the rare very-far mid puzzles, ~8 s each — still far inside
+// the 60 s wall.
+export const V7_RESTART = {
+  seed: 0x11111111, // fresh fixed seed for the second restart SA
+  minBest: 50, // first SA must have ended this far from solved
+  maxCells: 2400, // second restart only on mid puzzles up to this size
+  followupExpCap: 500, // E2 follow-up expansions on a restart near-miss (best <= 12)
+};
+
 const MAX_SEARCH_NODES = 200000;
 
 export class Solver {
@@ -1716,7 +1748,10 @@ export class Solver {
     // Gated to best > 12: at best <= 12 the cheap E2 stage (below) is the
     // right tool and usually solves, so the expensive restart must not
     // run there and burn 5.5 s first.
+    let rRan = false;
+    let rBest = -1;
     if (best > 12 && isMid && cells <= V6_RESTART.maxCells) {
+      rRan = true;
       const rsa = new GibbsSA(
         { width: this.W, height: this.H, rowClues: this.rowClues, colClues: this.colClues },
         V6_RESTART.seed,
@@ -1741,12 +1776,63 @@ export class Solver {
         this.stage = "R";
         return true;
       }
+      rBest = rbest;
       if (rbest <= 12) {
         this.guide = rbestGrid;
         this.expansions = 0;
         this.expAborted = false;
         if (this.searchEx(V6_RESTART.followupExpCap, V5_CAPS.placementCap)) {
           this.stage = "R-E2";
+          this.guide = null;
+          return true;
+        }
+        this.guide = null;
+      }
+    }
+    // v7-R2: second fresh-seed cold restart of the SA, same 2-cycle
+    // structure as R but seed 0x11111111 and a different gate (see
+    // V7_RESTART): it fires only where the first SA ended very far
+    // (best >= 50) — the regime where the basin is deeply wrong and only
+    // a fresh anneal can help — on mid puzzles up to 2400 cells, and
+    // never where R already landed a near-miss (rbest <= 12). On the
+    // fixed sets it fires exactly once (seed-1 deep-06, 48x48, best 50),
+    // which it solves. Same safety net as R: on solve return immediately
+    // (stage "R2", skipping the E2 burn); on a near-miss try the guided
+    // exact stage with a low cap (stage "R2-E2"); on failure the restart
+    // grid is discarded and D2/E2 below run verbatim on the first SA's
+    // best grid, so a failed R2 can never make the result worse than v6.
+    // Deterministic: fixed seed, fixed counts.
+    if (best >= V7_RESTART.minBest && isMid && cells <= V7_RESTART.maxCells && (!rRan || rBest > 12)) {
+      const rsa2 = new GibbsSA(
+        { width: this.W, height: this.H, rowClues: this.rowClues, colClues: this.colClues },
+        V7_RESTART.seed,
+      );
+      rsa2.initRows();
+      let r2best = rsa2.total;
+      let r2bestGrid = rsa2.bestGrid.slice();
+      for (let cycle = 0; cycle < 2; cycle++) {
+        if (cycle > 0) {
+          rsa2.setGrid(r2bestGrid);
+          rsa2.perturb(8, 6);
+        }
+        const b = rsa2.run(1500, cycle === 0 ? 5 : 3, 0.02);
+        if (b < r2best) {
+          r2best = b;
+          r2bestGrid = rsa2.bestGrid.slice();
+        }
+        if (r2best === 0) break;
+      }
+      if (r2best === 0) {
+        this.grid = r2bestGrid;
+        this.stage = "R2";
+        return true;
+      }
+      if (r2best <= 12) {
+        this.guide = r2bestGrid;
+        this.expansions = 0;
+        this.expAborted = false;
+        if (this.searchEx(V7_RESTART.followupExpCap, V5_CAPS.placementCap)) {
+          this.stage = "R2-E2";
           this.guide = null;
           return true;
         }
